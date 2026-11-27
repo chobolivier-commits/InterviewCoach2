@@ -1,55 +1,68 @@
-import { Redis } from '@upstash/redis';
+import {
+  consumeOne, getClientIp, getCredits, grantProIp, isProActive, isValidUserId,
+  legacyAddEnabled, legacyAddFromRevenueCat, legacyIpGrantsEnabled, openSession, RATE, rateLimit,
+} from './_lib/security.js';
 
-const redis = Redis.fromEnv();
-
+// L'appli peut seulement : lire son solde (GET) et démarrer un entretien (POST action « consume » / « start »).
+// Les crédits sont ajoutés uniquement par api/revenuecat-webhook.js après un achat confirmé.
 export default async function handler(req, res) {
-  if (req.method === 'GET') {
-    const { userId } = req.query;
+  const ip = getClientIp(req);
 
-    if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
+  try {
+    if (!(await rateLimit('credits-ip', ip, RATE.creditsIp))) {
+      return res.status(429).json({ error: 'rate_limited' });
     }
 
-    try {
-      const credits = await redis.get(`credits:${userId}`);
-      return res.status(200).json({ credits: credits ?? 0 });
-    } catch (e) {
-      return res.status(500).json({ error: e.message });
-    }
-  }
-
-  if (req.method === 'POST') {
-    const { userId, action, amount } = req.body;
-
-    if (!userId || !action || !amount) {
-      return res.status(400).json({ error: 'userId, action and amount are required' });
+    if (req.method === 'GET') {
+      const { userId } = req.query;
+      if (!isValidUserId(userId)) {
+        return res.status(400).json({ error: 'userId is required' });
+      }
+      const [credits, pro] = await Promise.all([getCredits(userId), isProActive(userId)]);
+      // Appli publiée : un abonné Pro n'appelle jamais « consume », on autorise donc son IP ici.
+      if (pro && legacyIpGrantsEnabled()) await grantProIp(ip);
+      return res.status(200).json({ credits, pro });
     }
 
-    if (action !== 'add' && action !== 'consume') {
-      return res.status(400).json({ error: 'action must be "add" or "consume"' });
-    }
+    if (req.method === 'POST') {
+      const { userId, action } = req.body || {};
+      if (!isValidUserId(userId) || !action) {
+        return res.status(400).json({ error: 'userId and action are required' });
+      }
+      if (!(await rateLimit('credits-user', userId, RATE.creditsUser))) {
+        return res.status(429).json({ error: 'rate_limited' });
+      }
 
-    try {
-      const current = (await redis.get(`credits:${userId}`)) ?? 0;
-
-      if (action === 'consume') {
-        if (current < amount) {
-          return res.status(403).json({ error: 'Insufficient credits', credits: current });
+      if (action === 'consume' || action === 'start') {
+        // Le montant envoyé par l'appli est ignoré : 1 entretien = 1 crédit.
+        if (await isProActive(userId)) {
+          const sessionToken = await openSession(userId, 'pro', ip);
+          return res.status(200).json({ credits: await getCredits(userId), pro: true, sessionToken });
         }
-        const newBalance = current - amount;
-        await redis.set(`credits:${userId}`, newBalance);
-        return res.status(200).json({ credits: newBalance });
+        const balance = await consumeOne(userId);
+        if (balance < 0) {
+          return res.status(403).json({ error: 'Insufficient credits', credits: await getCredits(userId) });
+        }
+        const sessionToken = await openSession(userId, 'credit', ip);
+        return res.status(200).json({ credits: balance, sessionToken });
       }
 
       if (action === 'add') {
-        const newBalance = current + amount;
-        await redis.set(`credits:${userId}`, newBalance);
-        return res.status(200).json({ credits: newBalance });
+        // COMPATIBILITÉ TEMPORAIRE (appli publiée) — à retirer, voir LEGACY_ADD_COMPAT.
+        // Le montant envoyé est ignoré : seuls les achats confirmés par RevenueCat sont crédités.
+        if (!legacyAddEnabled()) {
+          return res.status(410).json({ error: 'Credits are added by the server after purchase' });
+        }
+        const granted = await legacyAddFromRevenueCat(userId);
+        return res.status(200).json({ credits: await getCredits(userId), granted });
       }
-    } catch (e) {
-      return res.status(500).json({ error: e.message });
-    }
-  }
 
-  return res.status(405).json({ error: 'Method not allowed' });
+      return res.status(400).json({ error: 'action must be "consume"' });
+    }
+
+    return res.status(405).json({ error: 'Method not allowed' });
+  } catch (e) {
+    console.error('Erreur credits:', e);
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
 }

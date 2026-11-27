@@ -1,7 +1,6 @@
-import { Redis } from '@upstash/redis';
 import { google } from 'googleapis';
-
-const redis = Redis.fromEnv();
+import { redis } from './_lib/redis.js';
+import { getClientIp, isValidUserId, openSession, rateLimit } from './_lib/security.js';
 
 async function verifyIntegrityToken(token) {
   const credentials = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_KEY);
@@ -27,10 +26,9 @@ export default async function handler(req, res) {
   }
 
   const { deviceId, integrityToken } = req.body;
-  const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim()
-    || req.socket.remoteAddress;
+  const clientIp = getClientIp(req);
 
-  if (!deviceId) {
+  if (!isValidUserId(deviceId)) {
     return res.status(400).json({ error: 'deviceId manquant' });
   }
   if (!integrityToken) {
@@ -38,6 +36,10 @@ export default async function handler(req, res) {
   }
 
   try {
+    if (!(await rateLimit('integrity-ip', clientIp, 10))) {
+      return res.status(429).json({ error: 'rate_limited' });
+    }
+
     // 0. Vérifier le token Play Integrity auprès de Google
     let payload;
     try {
@@ -65,22 +67,24 @@ export default async function handler(req, res) {
       });
     }
 
-    // 1. Vérifier si ce device a déjà consommé son essai gratuit (à vie)
+    // 1 + 2. Marque le device (permanent) de façon atomique : un seul essai à vie,
+    // même si plusieurs requêtes arrivent en même temps.
     const deviceKey = `trial:device:${deviceId}`;
-    const deviceAlreadyUsed = await redis.get(deviceKey);
+    const firstUse = await redis().set(deviceKey, true, { nx: true }); // pas de TTL = permanent
 
-    if (deviceAlreadyUsed) {
+    if (firstUse !== 'OK') {
       return res.status(200).json({
         eligible: false,
         reason: 'device_already_used',
       });
     }
 
-    // 2. Éligible ; on marque le device (permanent)
-    await redis.set(deviceKey, true); // pas de TTL = permanent
+    // 3. Ouvre une session d'essai (budget limité d'appels chat/speech)
+    const sessionToken = await openSession(deviceId, 'trial', clientIp);
 
     return res.status(200).json({
       eligible: true,
+      sessionToken,
     });
   } catch (error) {
     console.error('Erreur verify-integrity:', error);
