@@ -8,20 +8,44 @@ import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, SafeAreaView,
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Buffer } from 'buffer';
 
-const callClaude = async (messages: any[], system: string) => {
-  const res = await fetch('https://interview-coach2-sooty.vercel.app/api/chat', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 1000,
-      system,
-      messages,
-    }),
-  });
+// Identifiants de l'entretien en cours, envoyés à /api/chat et /api/speech.
+type SessionAuth = { token: string | null; userId: string | null };
+
+const sessionHeaders = (auth: SessionAuth): Record<string, string> => ({
+  ...(auth.token ? { 'x-session-token': auth.token } : {}),
+  ...(auth.userId ? { 'x-user-id': auth.userId } : {}),
+});
+
+// Erreur renvoyée par le serveur, avec son code HTTP (0 = pas de réseau).
+class ApiError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+const apiErrorMessage = (status: number) => {
+  if (status === 402) return "Accès refusé : aucun essai, crédit ou abonnement actif n'a été reconnu pour cet entretien. Relance un entretien depuis l'accueil.";
+  if (status === 403) return "Cet entretien a atteint sa limite d'échanges. Lance un nouvel entretien pour continuer.";
+  if (status === 429) return 'Trop de demandes en peu de temps. Patiente quelques secondes, puis réessaie.';
+  if (status === 413) return 'Ta réponse est trop longue. Essaie de la raccourcir.';
+  return 'Le serveur ne répond pas pour le moment. Vérifie ta connexion et réessaie.';
+};
+
+// Le modèle et la longueur de réponse sont fixés par le serveur.
+const callClaude = async (messages: any[], system: string, auth: SessionAuth) => {
+  let res: Response;
+  try {
+    res = await fetch('https://interview-coach2-sooty.vercel.app/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders(auth) },
+      body: JSON.stringify({ system, messages }),
+    });
+  } catch {
+    throw new ApiError(0);
+  }
+  if (!res.ok) throw new ApiError(res.status);
   const data = await res.json();
   return data.content?.[0]?.text || '';
 };
@@ -40,7 +64,7 @@ let currentSound: Audio.Sound | null = null;
 // Incrémenté à l'ouverture du micro : une voix encore en téléchargement ne sera pas jouée.
 let speechGeneration = 0;
 
-const speak = async (text: string, gender: 'homme' | 'femme' = 'homme') => {
+const speak = async (text: string, gender: 'homme' | 'femme', auth: SessionAuth) => {
   try {
     if (currentSound) {
       await currentSound.unloadAsync();
@@ -51,9 +75,14 @@ const speak = async (text: string, gender: 'homme' | 'femme' = 'homme') => {
     const voice = gender === 'femme' ? 'nova' : 'onyx';
     const res = await fetch('https://interview-coach2-sooty.vercel.app/api/speech', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders(auth) },
       body: JSON.stringify({ text: cleanText, voice }),
     });
+    if (!res.ok) {
+      // Le texte reste affiché : on n'interrompt pas l'entretien pour la voix.
+      console.log('Voix indisponible, code', res.status);
+      return;
+    }
     const data = await res.json();
     if (!data.audio || generation !== speechGeneration) return;
     const uri = `data:audio/mp3;base64,${data.audio}`;
@@ -97,6 +126,8 @@ export default function HomeScreen() {
 const [trialQuestionsUsed, setTrialQuestionsUsed] = useState(0);
 const [checkingEligibility, setCheckingEligibility] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
+  // Jeton de session + ID RevenueCat, valables pour tout l'entretien en cours.
+  const sessionAuthRef = useRef<SessionAuth>({ token: null, userId: null });
 
   useEffect(() => {
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
@@ -314,10 +345,11 @@ const token = await PlayIntegrity.requestIntegrityToken(nonce);
     setIntegrityResult('❌ Erreur: ' + (e.message || e.code || String(e)));
   }
 };
-const checkTrialEligibility = async (): Promise<boolean> => {
+// Renvoie le jeton de session d'essai si l'appareil est éligible, sinon null.
+const checkTrialEligibility = async (): Promise<string | null> => {
   try {
     const isAvailable = await PlayIntegrity.isPlayIntegrityAvailable();
-    if (!isAvailable) return false;
+    if (!isAvailable) return null;
 
     await PlayIntegrity.prepareStandardIntegrityTokenProvider('205330469023');
     const rawNonce = 'trial-' + Date.now();
@@ -335,41 +367,81 @@ const checkTrialEligibility = async (): Promise<boolean> => {
       body: JSON.stringify({ deviceId, integrityToken }),
     });
     const data = await res.json();
-    return data.eligible === true;
+    return data.eligible === true && typeof data.sessionToken === 'string' ? data.sessionToken : null;
   } catch (e) {
     console.log('Erreur checkTrialEligibility:', e);
-    return false;
+    return null;
+  }
+};
+
+// Ouvre une session payée : « consume » (1 crédit) ou « start » (abonné Pro, sans crédit).
+const openPaidSession = async (userId: string, action: 'consume' | 'start') => {
+  try {
+    const res = await fetch('https://interview-coach2-sooty.vercel.app/api/credits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, action }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && typeof data.sessionToken === 'string') {
+      return { ok: true as const, token: data.sessionToken as string };
+    }
+    return { ok: false as const, status: res.ok ? 0 : res.status };
+  } catch {
+    return { ok: false as const, status: 0 };
   }
 };
 
   const startInterview = async () => {
     if (checkingEligibility) return;
-  if (!isPro) {
-    if (credits && credits > 0) {
-      try {
-        const userId = await Purchases.getAppUserID();
-        await fetch('https://interview-coach2-sooty.vercel.app/api/credits', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId, action: 'consume', amount: 1 }),
-        });
-        await fetchCredits();
-      } catch (e) {
-        console.log('Erreur consommation crédit:', e);
+    // L'ancien jeton n'est plus valable dès qu'on lance un nouvel entretien.
+    sessionAuthRef.current = { token: null, userId: null };
+
+    let userId: string;
+    try {
+      userId = await Purchases.getAppUserID();
+    } catch (e) {
+      console.log('Erreur getAppUserID:', e);
+      Alert.alert('Impossible de démarrer', apiErrorMessage(0));
+      return;
+    }
+
+    let token: string | null;
+    let trial = false;
+    setCheckingEligibility(true);
+    if (isPro || (credits && credits > 0)) {
+      const result = await openPaidSession(userId, isPro ? 'start' : 'consume');
+      await fetchCredits();
+      setCheckingEligibility(false);
+      if (!result.ok) {
+        if (result.status === 403) {
+          // Pas de crédit côté serveur : l'entretien ne démarre pas.
+          Alert.alert(
+            isPro ? 'Abonnement non reconnu' : 'Crédits insuffisants',
+            isPro
+              ? "Ton abonnement Pro n'a pas pu être vérifié. Réessaie dans un instant."
+              : "Tu n'as plus de crédit pour lancer un entretien.",
+          );
+          if (!isPro) setScreen('paywall');
+        } else {
+          Alert.alert('Impossible de démarrer', apiErrorMessage(result.status));
+        }
         return;
       }
+      token = result.token;
     } else {
-      setCheckingEligibility(true);
-      const eligible = await checkTrialEligibility();
+      token = await checkTrialEligibility();
       setCheckingEligibility(false);
-      if (!eligible) {
+      if (!token) {
         setScreen('paywall');
         return;
       }
-      setIsTrialMode(true);
-      setTrialQuestionsUsed(0);
+      trial = true;
     }
-  }
+
+    sessionAuthRef.current = { token, userId };
+    setIsTrialMode(trial);
+    setTrialQuestionsUsed(0);
 
     setScreen('interview');
     setLoading(true);
@@ -378,14 +450,15 @@ const checkTrialEligibility = async (): Promise<boolean> => {
     setQuestionCount(0);
     setHistory([]);
     try {
-      const text = await callClaude([{ role: 'user', content: 'Commence.' }], getSystem());
+      const text = await callClaude([{ role: 'user', content: 'Commence.' }], getSystem(), sessionAuthRef.current);
       const aiMsg = { role: 'assistant', content: text };
       setMessages([aiMsg]);
       setHistory([{ role: 'user', content: 'Commence.' }, { role: 'assistant', content: text }]);
       const cleanText = text.replace(/\{[\s\S]*?\}/g, '').trim();
-      if (cleanText) speak(cleanText, voiceGender);
+      if (cleanText) speak(cleanText, voiceGender, sessionAuthRef.current);
     } catch (e) {
-      setMessages([{ role: 'assistant', content: 'Erreur réseau.' }]);
+      const status = e instanceof ApiError ? e.status : 0;
+      setMessages([{ role: 'assistant', content: `⚠️ ${apiErrorMessage(status)}` }]);
     }
     setLoading(false);
   };
@@ -401,7 +474,7 @@ const sendAnswer = async (overrideText?: string) => {
     setInput('');
     setLoading(true);
     try {
-      const text = await callClaude(newHistory, getSystem());
+      const text = await callClaude(newHistory, getSystem(), sessionAuthRef.current);
       let feedback: Feedback | null = null;
       const match = text.match(/\{[\s\S]*\}/);
       if (match) {
@@ -418,10 +491,10 @@ const sendAnswer = async (overrideText?: string) => {
       const aiMsg = { role: 'assistant', content: displayText, feedback };
       setMessages([...newMsgs, aiMsg]);
       setHistory([...newHistory, { role: 'assistant', content: text }]);
-      if (feedback?.conseil) speak(feedback.conseil + '. ' + (feedback.prochaine_question || ''), voiceGender);
+      if (feedback?.conseil) speak(feedback.conseil + '. ' + (feedback.prochaine_question || ''), voiceGender, sessionAuthRef.current);
       else {
         const cleanText = text.replace(/\{[\s\S]*?\}/g, '').trim();
-        if (cleanText) speak(cleanText, voiceGender);
+        if (cleanText) speak(cleanText, voiceGender, sessionAuthRef.current);
       }
       if (isTrialMode && trialQuestionsUsed + 1 >= 3) {
   setTimeout(() => setScreen('paywall'), 500);
@@ -430,7 +503,9 @@ const sendAnswer = async (overrideText?: string) => {
 }
 if (isTrialMode) setTrialQuestionsUsed(p => p + 1);
     } catch (e) {
-      setMessages(p => [...p, { role: 'assistant', content: 'Erreur.' }]);
+      // La réponse reste dans l'historique : elle sera transmise avec la suivante.
+      const status = e instanceof ApiError ? e.status : 0;
+      setMessages(p => [...p, { role: 'assistant', content: `⚠️ ${apiErrorMessage(status)}` }]);
     }
     setLoading(false);
   };
