@@ -1,6 +1,7 @@
 import Purchases from 'react-native-purchases';
 import PlayIntegrity from 'react-native-google-play-integrity';
 import { Audio } from 'expo-av';
+import * as Application from 'expo-application';
 import * as Speech from 'expo-speech';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import { useEffect, useRef, useState } from 'react';
@@ -486,8 +487,24 @@ const token = await PlayIntegrity.requestIntegrityToken(nonce);
   }
 };
 // Renvoie le jeton de session d'essai si l'appareil est éligible, sinon null.
+// Identifiant Android de l'appareil (ANDROID_ID) : stable après une réinstallation,
+// ne change qu'après une réinitialisation d'usine. Même format accepté que côté serveur.
+const getTrialDeviceId = (): string | null => {
+  if (Platform.OS !== 'android') return null;
+  try {
+    const id = Application.getAndroidId();
+    return typeof id === 'string' && /^[A-Za-z0-9$:._@-]{1,128}$/.test(id) ? id : null;
+  } catch (e) {
+    console.log('Erreur getAndroidId:', e);
+    return null;
+  }
+};
+
 const checkTrialEligibility = async (): Promise<string | null> => {
   try {
+    const deviceId = getTrialDeviceId();
+    if (!deviceId) return null;
+
     const isAvailable = await PlayIntegrity.isPlayIntegrityAvailable();
     if (!isAvailable) return null;
 
@@ -499,7 +516,6 @@ const checkTrialEligibility = async (): Promise<string | null> => {
       .replace(/\//g, '_')
       .replace(/=+$/, '');
     const integrityToken = await PlayIntegrity.requestIntegrityToken(nonce);
-    const deviceId = await Purchases.getAppUserID();
 
     const res = await fetch('https://interview-coach2-sooty.vercel.app/api/verify-integrity', {
       method: 'POST',
