@@ -37,6 +37,8 @@ function cleanForSpeech(text: string) {
 }
 
 let currentSound: Audio.Sound | null = null;
+// Incrémenté à l'ouverture du micro : une voix encore en téléchargement ne sera pas jouée.
+let speechGeneration = 0;
 
 const speak = async (text: string, gender: 'homme' | 'femme' = 'homme') => {
   try {
@@ -44,6 +46,7 @@ const speak = async (text: string, gender: 'homme' | 'femme' = 'homme') => {
       await currentSound.unloadAsync();
       currentSound = null;
     }
+    const generation = speechGeneration;
     const cleanText = cleanForSpeech(text);
     const voice = gender === 'femme' ? 'nova' : 'onyx';
     const res = await fetch('https://interview-coach2-sooty.vercel.app/api/speech', {
@@ -52,7 +55,7 @@ const speak = async (text: string, gender: 'homme' | 'femme' = 'homme') => {
       body: JSON.stringify({ text: cleanText, voice }),
     });
     const data = await res.json();
-    if (!data.audio) return;
+    if (!data.audio || generation !== speechGeneration) return;
     const uri = `data:audio/mp3;base64,${data.audio}`;
     const { sound } = await Audio.Sound.createAsync({ uri }, { shouldPlay: true });
     currentSound = sound;
@@ -97,7 +100,7 @@ const [checkingEligibility, setCheckingEligibility] = useState(false);
 
   useEffect(() => {
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
-  }, [messages, loading]);
+  }, [messages, loading, input]);
   const fetchCredits = async () => {
   try {
     const userId = await Purchases.getAppUserID();
@@ -132,24 +135,108 @@ const checkSubscription = async () => {
     console.log('Erreur checkSubscription:', e);
   }
 };
-const finalTranscriptRef = useRef('');
+// --- Micro : dictée continue, envoi uniquement au 2e appui (■) ---
+const committedTextRef = useRef('');   // segments déjà finalisés (toute la réponse)
+const interimTextRef = useRef('');     // segment en cours de reconnaissance
+const recordingRef = useRef(false);    // la dictée est-elle en cours ?
+const userStoppedRef = useRef(false);  // arrêt demandé par l'utilisateur (■)
+const discardRef = useRef(false);      // arrêt sans envoi (sortie de l'écran entretien)
+const restartCountRef = useRef(0);     // relances successives sans aucun résultat
+const fatalErrorRef = useRef(false);   // erreur qui empêche toute relance
+const engineActiveRef = useRef(false); // le moteur de reconnaissance tourne-t-il ?
+
+const RECOGNITION_OPTIONS = { lang: 'fr-FR', continuous: true, interimResults: true };
+const MAX_SILENT_RESTARTS = 20;
+
+const joinText = (a: string, b: string) => [a.trim(), b.trim()].filter(Boolean).join(' ');
+const currentAnswer = () => joinText(committedTextRef.current, interimTextRef.current);
+
+const resetDictation = () => {
+  committedTextRef.current = '';
+  interimTextRef.current = '';
+  setInput('');
+};
 
 useSpeechRecognitionEvent('result', (event) => {
-  if (event.results[0]) {
-    const transcript = event.results[0].transcript;
-    setInput(transcript);
-    finalTranscriptRef.current = transcript;
+  const transcript = event.results[0]?.transcript ?? '';
+  restartCountRef.current = 0;
+  if (event.isFinal) {
+    // Segment terminé : on l'ajoute au texte déjà dicté, sans l'écraser.
+    committedTextRef.current = joinText(committedTextRef.current, transcript);
+    interimTextRef.current = '';
+  } else {
+    interimTextRef.current = transcript;
   }
+  setInput(currentAnswer());
+});
+
+useSpeechRecognitionEvent('error', (event) => {
+  console.log('Erreur reconnaissance vocale:', event.error, event.message);
+  // Silence ou coupure passagère : l'événement 'end' qui suit relancera le micro.
+  const recoverable = ['no-speech', 'speech-timeout', 'client', 'busy', 'unknown', 'aborted'];
+  if (!recoverable.includes(event.error)) fatalErrorRef.current = true;
+});
+
+useSpeechRecognitionEvent('start', () => {
+  engineActiveRef.current = true;
 });
 
 useSpeechRecognitionEvent('end', () => {
-  setIsRecording(false);
-  const transcript = finalTranscriptRef.current.trim();
-  if (transcript) {
-    sendAnswer(transcript);
-    finalTranscriptRef.current = '';
+  engineActiveRef.current = false;
+  if (!recordingRef.current) return;
+
+  // Arrêt automatique (silence, Android…) : on relance sans rien envoyer.
+  if (!userStoppedRef.current && !fatalErrorRef.current && restartCountRef.current < MAX_SILENT_RESTARTS) {
+    restartCountRef.current += 1;
+    // Le segment en cours est conservé comme texte acquis.
+    committedTextRef.current = currentAnswer();
+    interimTextRef.current = '';
+    setTimeout(() => {
+      if (recordingRef.current && !userStoppedRef.current) {
+        ExpoSpeechRecognitionModule.start(RECOGNITION_OPTIONS);
+      }
+    }, 250);
+    return;
   }
+
+  finishRecording();
 });
+
+// Arrêt définitif de la dictée (appelé une seule fois).
+const finishRecording = () => {
+  if (!recordingRef.current) return;
+  recordingRef.current = false;
+  setIsRecording(false);
+  const answer = currentAnswer();
+
+  if (userStoppedRef.current && !discardRef.current) {
+    // 2e appui sur ■ : on envoie la réponse complète (rien si rien n'a été dit).
+    resetDictation();
+    if (answer) sendAnswer(answer);
+  } else if (discardRef.current) {
+    resetDictation();
+  } else {
+    // Erreur bloquante : on garde le texte dicté, le prochain appui sur 🎤 le complétera.
+    committedTextRef.current = answer;
+    interimTextRef.current = '';
+    Alert.alert('Micro interrompu', 'La reconnaissance vocale s\'est arrêtée. Appuie sur 🎤 pour reprendre ta réponse.');
+  }
+};
+
+// Si on quitte l'écran d'entretien en pleine dictée, on coupe le micro sans rien envoyer.
+useEffect(() => {
+  if (screen === 'interview') return;
+  if (recordingRef.current) {
+    discardRef.current = true;
+    userStoppedRef.current = true;
+    recordingRef.current = false;
+    setIsRecording(false);
+    ExpoSpeechRecognitionModule.abort();
+  }
+  // Pas de texte dicté qui traîne d'un entretien à l'autre.
+  committedTextRef.current = '';
+  interimTextRef.current = '';
+}, [screen]);
 
   const getSystem = () => `Tu es un recruteur senior chez ${company}, pour un poste de ${role} niveau ${level}, dans le secteur ${sector}. Le recruteur qui mène l'entretien s'appelle d'un prénom lié au genre choisi ${voiceGender === 'femme' ? 'féminin' : 'masculin'}, invente les toi-même.${cv ? `Voici le CV du candidat : ${cv}.` : ''}${jobAd ? `Voici l'annonce du poste : ${jobAd}.` : ''} ${cv || jobAd ? 'Base tes questions sur ces informations pour personnaliser l\'entretien, comme un vrai recruteur qui a lu le dossier du candidat.' : ''}
 
@@ -164,16 +251,48 @@ Pose UNE question à la fois. Après chaque réponse, réponds UNIQUEMENT en JSO
 
   const startRecording = async () => {
     Speech.stop();
+    // Coupe la voix du recruteur (expo-av) pour qu'elle ne soit pas captée par le micro.
+    speechGeneration += 1;
+    if (currentSound) {
+      const sound = currentSound;
+      currentSound = null;
+      try {
+        await sound.stopAsync();
+        await sound.unloadAsync();
+      } catch (e) {
+        console.log('Erreur arrêt voix recruteur:', e);
+      }
+    }
     const { granted } = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
     if (!granted) return;
+    // Le texte éventuellement conservé après une erreur est gardé et complété.
+    userStoppedRef.current = false;
+    discardRef.current = false;
+    fatalErrorRef.current = false;
+    restartCountRef.current = 0;
+    recordingRef.current = true;
     setIsRecording(true);
-    setInput('');
-    ExpoSpeechRecognitionModule.start({ lang: 'fr-FR', continuous: false });
+    setInput(currentAnswer());
+    ExpoSpeechRecognitionModule.start(RECOGNITION_OPTIONS);
   };
 
   const stopRecording = () => {
+    // L'envoi se fait dans 'end', une fois le dernier segment reconnu.
+    userStoppedRef.current = true;
+    if (!engineActiveRef.current) {
+      // Appui pendant une relance automatique : le moteur n'écoute pas (ou démarre à peine).
+      ExpoSpeechRecognitionModule.abort();
+      finishRecording();
+      return;
+    }
     ExpoSpeechRecognitionModule.stop();
-    setIsRecording(false);
+    // Filet de sécurité si 'end' n'arrive jamais : on ne reste pas bloqué.
+    setTimeout(() => {
+      if (recordingRef.current && userStoppedRef.current) {
+        ExpoSpeechRecognitionModule.abort();
+        finishRecording();
+      }
+    }, 4000);
   };
 const testPlayIntegrity = async () => {
   try {
@@ -477,6 +596,11 @@ if (isTrialMode) setTrialQuestionsUsed(p => p + 1);
               </View>
             );
           })}
+          {isRecording && (
+            <View style={[s.userBubble, { opacity: 0.6, marginBottom: 16 }]}>
+              <Text style={s.userText}>{input || '🎙️ Je t\'écoute…'}</Text>
+            </View>
+          )}
           {loading && <ActivityIndicator color="#E8552E" style={{ marginTop: 8 }} />}
         </ScrollView>
 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 12, paddingTop: 8, paddingBottom: insets.bottom + 8 }}>
