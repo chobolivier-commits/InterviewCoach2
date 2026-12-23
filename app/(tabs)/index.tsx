@@ -196,8 +196,14 @@ const [purchasing, setPurchasing] = useState(false);
 const [purchaseStatus, setPurchaseStatus] = useState<string | null>(null);
 // Renonciation au droit de rétractation : décochée à chaque ouverture du paywall.
 const [waiverAccepted, setWaiverAccepted] = useState(false);
+// ID support : identifiant RevenueCat affiché en bas du paywall (voir docs/support-credits.md).
+const [supportId, setSupportId] = useState<string | null>(null);
 useEffect(() => {
-  if (screen === 'paywall') setWaiverAccepted(false);
+  if (screen !== 'paywall') return;
+  setWaiverAccepted(false);
+  Purchases.getAppUserID()
+    .then(setSupportId)
+    .catch((e) => console.log('Erreur getAppUserID:', e));
 }, [screen]);
 const purchaseDisabled = purchasing || !waiverAccepted;
 const TERMS_URL = 'https://emmelio.fr/recruito/conditions-utilisation.html';
@@ -930,6 +936,12 @@ if (screen === 'paywall') return (
       <TouchableOpacity onPress={() => setScreen('home')} disabled={purchasing}>
         <Text style={s.back}>← Retour</Text>
       </TouchableOpacity>
+
+      {supportId && (
+        <Text style={s.supportId} selectable>
+          ID support : {supportId}
+        </Text>
+      )}
     </View>
   </SafeAreaView>
 );
@@ -975,6 +987,7 @@ chipTextActive: { color: '#FFB37A', fontWeight: '600' },
   checkboxChecked: { backgroundColor: '#E8552E', borderColor: '#E8552E' },
   checkboxMark: { color: '#fff', fontSize: 14, fontWeight: '800', lineHeight: 16 },
   waiverText: { flex: 1, color: '#B9AC9C', fontSize: 14, lineHeight: 20 },
+  supportId: { color: '#6F6253', fontSize: 11, textAlign: 'center' },
   restoreLink: { color: '#9C8C79', fontSize: 14, textDecorationLine: 'underline' },
   termsLink: { color: '#F2A65A', fontSize: 14, textDecorationLine: 'underline', marginLeft: 34, marginBottom: 20 },
   label: { color: '#B9AC9C', fontSize: 12, fontWeight: '700', letterSpacing: 1, textTransform: 'uppercase', marginBottom: 8, marginTop: 16 },

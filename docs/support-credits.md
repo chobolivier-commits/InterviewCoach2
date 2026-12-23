@@ -17,7 +17,7 @@ Ne s'applique pas à l'abonnement Pro : il se récupère avec le bouton « Resta
 
 1. **Le numéro de commande Google Play**, qui commence par `GPA.` (par exemple `GPA.3345-1234-5678-90123`). Il figure dans l'e-mail de reçu de Google et dans Google Play → Profil → Paiements et abonnements → Budget et historique.
 2. **L'adresse e-mail du compte Google** utilisé pour l'achat, pour vérifier qu'il s'agit bien de l'acheteur.
-3. **Le nouvel identifiant RevenueCat** de son appli (voir l'étape 3).
+3. **L'« ID support »** affiché en bas de l'écran d'achat de l'appli (voir l'étape 3).
 
 ## Étape 1 : vérifier la commande dans la Play Console
 
@@ -37,13 +37,16 @@ Vérifie :
 
 ## Étape 3 : obtenir le nouvel identifiant
 
-L'appli n'affiche pas encore son identifiant RevenueCat. En attendant un affichage « ID support » dans l'appli, deux possibilités :
+L'appli affiche son identifiant RevenueCat en bas de l'écran d'achat, en petit et en gris : « ID support : $RCAnonymousID:… ».
 
-- **Avec les journaux Vercel** :
-  1. Demande au client d'ouvrir l'appli à une heure précise, convenue avec lui. L'appli appelle alors `GET /api/credits?userId=…`.
-  2. Dans Vercel → projet → **Logs**, filtre sur `/api/credits` autour de cette heure. Le paramètre `userId` donne le nouvel identifiant.
-  3. Vérifie que les journaux affichent bien le paramètre de requête. Si ce n'est pas le cas, utilise l'autre méthode.
-- **Avec RevenueCat** : si le client a fait un achat ou une restauration depuis sa nouvelle installation, sa nouvelle fiche apparaît dans **Customers**. Elle est classée par dernière activité et rattachée à son compte Google Play.
+Demande au client :
+1. d'ouvrir Recruito, puis l'écran d'achat (bouton « Acheter des crédits » sur l'écran de configuration, ou en lançant un entretien sans crédit) ;
+2. d'appuyer longuement sur la ligne « ID support » pour la sélectionner et la copier ;
+3. de te l'envoyer par e-mail. Une capture d'écran convient aussi, mais recopie alors l'identifiant avec soin.
+
+L'identifiant commence en général par `$RCAnonymousID:` suivi de 32 caractères. Vérifie qu'il existe bien dans RevenueCat → **Customers** (recherche par App User ID) et qu'il est **différent** de l'ancien identifiant trouvé à l'étape 2.
+
+Version de l'appli trop ancienne (pas de ligne « ID support ») : demande au client de mettre l'appli à jour depuis le Play Store.
 
 Ne passe pas à l'étape suivante tant que le nouvel identifiant n'est pas certain. Créditer le mauvais identifiant donne des entretiens gratuits à quelqu'un d'autre.
 
