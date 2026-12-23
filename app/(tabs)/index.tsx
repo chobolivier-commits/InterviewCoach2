@@ -16,18 +16,32 @@ const sessionHeaders = (auth: SessionAuth): Record<string, string> => ({
   ...(auth.userId ? { 'x-user-id': auth.userId } : {}),
 });
 
-// Erreur renvoyée par le serveur, avec son code HTTP (0 = pas de réseau).
+// Erreur renvoyée par le serveur : code HTTP (0 = pas de réseau) et code d'erreur éventuel.
 class ApiError extends Error {
   status: number;
-  constructor(status: number) {
+  code: string | null;
+  constructor(status: number, code: string | null = null) {
     super(`HTTP ${status}`);
     this.status = status;
+    this.code = code;
   }
 }
 
-const apiErrorMessage = (status: number) => {
+const readErrorCode = async (res: Response): Promise<string | null> => {
+  try {
+    const data = await res.json();
+    return typeof data?.error === 'string' ? data.error : null;
+  } catch {
+    return null;
+  }
+};
+
+const PRO_NOT_ACTIVE_MESSAGE = "Ton abonnement n'a pas été reconnu. Essaie \"Restaurer mes achats\" sur l'écran d'achat.";
+
+const apiErrorMessage = (status: number, code: string | null = null) => {
+  if (code === 'session_quota_exceeded') return "Cet entretien a atteint sa limite d'échanges. Lance un nouvel entretien pour continuer.";
+  if (code === 'pro_not_active') return PRO_NOT_ACTIVE_MESSAGE;
   if (status === 402) return "Accès refusé : aucun essai, crédit ou abonnement actif n'a été reconnu pour cet entretien. Relance un entretien depuis l'accueil.";
-  if (status === 403) return "Cet entretien a atteint sa limite d'échanges. Lance un nouvel entretien pour continuer.";
   if (status === 429) return 'Trop de demandes en peu de temps. Patiente quelques secondes, puis réessaie.';
   if (status === 413) return 'Ta réponse est trop longue. Essaie de la raccourcir.';
   return 'Le serveur ne répond pas pour le moment. Vérifie ta connexion et réessaie.';
@@ -45,7 +59,7 @@ const callClaude = async (messages: any[], system: string, auth: SessionAuth) =>
   } catch {
     throw new ApiError(0);
   }
-  if (!res.ok) throw new ApiError(res.status);
+  if (!res.ok) throw new ApiError(res.status, await readErrorCode(res));
   const data = await res.json();
   return data.content?.[0]?.text || '';
 };
@@ -386,9 +400,10 @@ const openPaidSession = async (userId: string, action: 'consume' | 'start') => {
     if (res.ok && typeof data.sessionToken === 'string') {
       return { ok: true as const, token: data.sessionToken as string };
     }
-    return { ok: false as const, status: res.ok ? 0 : res.status };
+    const code: string | null = typeof data.error === 'string' ? data.error : null;
+    return { ok: false as const, status: res.ok ? 0 : res.status, code };
   } catch {
-    return { ok: false as const, status: 0 };
+    return { ok: false as const, status: 0, code: null };
   }
 };
 
@@ -414,17 +429,15 @@ const openPaidSession = async (userId: string, action: 'consume' | 'start') => {
       await fetchCredits();
       setCheckingEligibility(false);
       if (!result.ok) {
-        if (result.status === 403) {
-          // Pas de crédit côté serveur : l'entretien ne démarre pas.
-          Alert.alert(
-            isPro ? 'Abonnement non reconnu' : 'Crédits insuffisants',
-            isPro
-              ? "Ton abonnement Pro n'a pas pu être vérifié. Réessaie dans un instant."
-              : "Tu n'as plus de crédit pour lancer un entretien.",
-          );
-          if (!isPro) setScreen('paywall');
+        // L'entretien ne démarre pas.
+        if (result.code === 'pro_not_active') {
+          Alert.alert('Abonnement non reconnu', PRO_NOT_ACTIVE_MESSAGE);
+          setScreen('paywall');
+        } else if (result.status === 403) {
+          Alert.alert('Crédits insuffisants', "Tu n'as plus de crédit pour lancer un entretien.");
+          setScreen('paywall');
         } else {
-          Alert.alert('Impossible de démarrer', apiErrorMessage(result.status));
+          Alert.alert('Impossible de démarrer', apiErrorMessage(result.status, result.code));
         }
         return;
       }
@@ -457,8 +470,8 @@ const openPaidSession = async (userId: string, action: 'consume' | 'start') => {
       const cleanText = text.replace(/\{[\s\S]*?\}/g, '').trim();
       if (cleanText) speak(cleanText, voiceGender, sessionAuthRef.current);
     } catch (e) {
-      const status = e instanceof ApiError ? e.status : 0;
-      setMessages([{ role: 'assistant', content: `⚠️ ${apiErrorMessage(status)}` }]);
+      const err = e instanceof ApiError ? e : new ApiError(0);
+      setMessages([{ role: 'assistant', content: `⚠️ ${apiErrorMessage(err.status, err.code)}` }]);
     }
     setLoading(false);
   };
@@ -504,8 +517,8 @@ const sendAnswer = async (overrideText?: string) => {
 if (isTrialMode) setTrialQuestionsUsed(p => p + 1);
     } catch (e) {
       // La réponse reste dans l'historique : elle sera transmise avec la suivante.
-      const status = e instanceof ApiError ? e.status : 0;
-      setMessages(p => [...p, { role: 'assistant', content: `⚠️ ${apiErrorMessage(status)}` }]);
+      const err = e instanceof ApiError ? e : new ApiError(0);
+      setMessages(p => [...p, { role: 'assistant', content: `⚠️ ${apiErrorMessage(err.status, err.code)}` }]);
     }
     setLoading(false);
   };
