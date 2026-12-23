@@ -3,7 +3,8 @@ import {
   legacyAddEnabled, legacyAddFromRevenueCat, legacyIpGrantsEnabled, openSession, RATE, rateLimit,
 } from './_lib/security.js';
 
-// L'appli peut seulement : lire son solde (GET) et démarrer un entretien (POST action « consume » / « start »).
+// L'appli peut seulement : lire son solde (GET) et démarrer un entretien
+// (POST « consume » : 1 crédit, ou Pro ; « start » : Pro uniquement, sinon 403 pro_not_active).
 // Les crédits sont ajoutés uniquement par api/revenuecat-webhook.js après un achat confirmé.
 export default async function handler(req, res) {
   const ip = getClientIp(req);
@@ -38,6 +39,10 @@ export default async function handler(req, res) {
         if (await isProActive(userId)) {
           const sessionToken = await openSession(userId, 'pro', ip);
           return res.status(200).json({ credits: await getCredits(userId), pro: true, sessionToken });
+        }
+        // « start » est réservé aux abonnés Pro : il ne consomme jamais de crédit.
+        if (action === 'start') {
+          return res.status(403).json({ error: 'pro_not_active', credits: await getCredits(userId) });
         }
         const balance = await consumeOne(userId);
         if (balance < 0) {
