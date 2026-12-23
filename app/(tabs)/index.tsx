@@ -4,7 +4,7 @@ import { Audio } from 'expo-av';
 import * as Speech from 'expo-speech';
 import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-speech-recognition';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, KeyboardAvoidingView, Linking, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Buffer } from 'buffer';
 
@@ -193,6 +193,13 @@ const checkSubscription = async (): Promise<boolean> => {
 // --- Achats : les crédits sont ajoutés par le serveur (webhook RevenueCat) ---
 const [purchasing, setPurchasing] = useState(false);
 const [purchaseStatus, setPurchaseStatus] = useState<string | null>(null);
+// Renonciation au droit de rétractation : décochée à chaque ouverture du paywall.
+const [waiverAccepted, setWaiverAccepted] = useState(false);
+useEffect(() => {
+  if (screen === 'paywall') setWaiverAccepted(false);
+}, [screen]);
+const purchaseDisabled = purchasing || !waiverAccepted;
+const TERMS_URL = 'https://emmelio.fr/recruito/conditions-utilisation.html';
 
 const isPurchaseCancelled = (e: any) =>
   e?.userCancelled === true || e?.code === Purchases.PURCHASES_ERROR_CODE.PURCHASE_CANCELLED_ERROR;
@@ -213,7 +220,7 @@ const findPackage = (identifier: string) =>
   offerings?.availablePackages?.find((p: any) => p.identifier === identifier);
 
 const buyPack = async (identifier: 'custom' | 'custom2') => {
-  if (purchasing) return;
+  if (purchaseDisabled) return;
   const pkg = findPackage(identifier);
   if (!pkg) {
     Alert.alert('Offre indisponible', 'Cette offre ne peut pas être chargée pour le moment. Réessaie dans un instant.');
@@ -246,7 +253,7 @@ const buyPack = async (identifier: 'custom' | 'custom2') => {
 };
 
 const buySubscription = async () => {
-  if (purchasing) return;
+  if (purchaseDisabled) return;
   const pkg = findPackage('$rc_monthly');
   if (!pkg) {
     Alert.alert('Offre indisponible', 'Cette offre ne peut pas être chargée pour le moment. Réessaie dans un instant.');
@@ -825,6 +832,24 @@ if (screen === 'paywall') return (
         Choisis une offre pour continuer tes entretiens
       </Text>
 
+      <TouchableOpacity
+        style={s.waiverRow}
+        onPress={() => setWaiverAccepted((v) => !v)}
+        disabled={purchasing}
+        accessibilityRole="checkbox"
+        accessibilityState={{ checked: waiverAccepted, disabled: purchasing }}
+      >
+        <View style={[s.checkbox, waiverAccepted && s.checkboxChecked]}>
+          {waiverAccepted && <Text style={s.checkboxMark}>✓</Text>}
+        </View>
+        <Text style={s.waiverText}>
+          Je demande l&apos;accès immédiat à mes entretiens et je reconnais perdre mon droit de rétractation dès qu&apos;ils sont disponibles.
+        </Text>
+      </TouchableOpacity>
+      <TouchableOpacity onPress={() => Linking.openURL(TERMS_URL)} accessibilityRole="link">
+        <Text style={s.termsLink}>Conditions d&apos;utilisation</Text>
+      </TouchableOpacity>
+
       {purchaseStatus && (
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 16 }}>
           <ActivityIndicator color="#E8552E" />
@@ -833,24 +858,24 @@ if (screen === 'paywall') return (
       )}
 
       <TouchableOpacity
-  style={[s.btn, { marginBottom: 12 }, purchasing && { opacity: 0.5 }]}
-  disabled={purchasing}
+  style={[s.btn, { marginBottom: 12 }, purchaseDisabled && { opacity: 0.5 }]}
+  disabled={purchaseDisabled}
   onPress={() => buyPack('custom')}
 >
   <Text style={s.btnText}>Pack Découverte — 3 entretiens (4,99€)</Text>
 </TouchableOpacity>
 
 <TouchableOpacity
-  style={[s.btn, { marginBottom: 12 }, purchasing && { opacity: 0.5 }]}
-  disabled={purchasing}
+  style={[s.btn, { marginBottom: 12 }, purchaseDisabled && { opacity: 0.5 }]}
+  disabled={purchaseDisabled}
   onPress={() => buyPack('custom2')}
 >
   <Text style={s.btnText}>Pack Sérénité — 8 entretiens (9,99€)</Text>
 </TouchableOpacity>
 
 <TouchableOpacity
-  style={[s.btn, { marginBottom: 24 }, purchasing && { opacity: 0.5 }]}
-  disabled={purchasing}
+  style={[s.btn, { marginBottom: 24 }, purchaseDisabled && { opacity: 0.5 }]}
+  disabled={purchaseDisabled}
   onPress={buySubscription}
 >
   <Text style={s.btnText}>Abonnement Pro — Illimité (19,99€/mois)</Text>
@@ -900,6 +925,12 @@ chipTextActive: { color: '#FFB37A', fontWeight: '600' },
   btnOff: { backgroundColor: 'rgba(232,85,46,0.2)' },
   btnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
   back: { color: '#9C8C79', fontSize: 14, marginBottom: 24 },
+  waiverRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginBottom: 8 },
+  checkbox: { width: 22, height: 22, borderRadius: 6, borderWidth: 2, borderColor: '#9C8C79', alignItems: 'center', justifyContent: 'center', marginTop: 2 },
+  checkboxChecked: { backgroundColor: '#E8552E', borderColor: '#E8552E' },
+  checkboxMark: { color: '#fff', fontSize: 14, fontWeight: '800', lineHeight: 16 },
+  waiverText: { flex: 1, color: '#B9AC9C', fontSize: 14, lineHeight: 20 },
+  termsLink: { color: '#F2A65A', fontSize: 14, textDecorationLine: 'underline', marginLeft: 34, marginBottom: 20 },
   label: { color: '#B9AC9C', fontSize: 12, fontWeight: '700', letterSpacing: 1, textTransform: 'uppercase', marginBottom: 8, marginTop: 16 },
   textField: { backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', borderRadius: 8, padding: 12, color: '#fff', fontSize: 15, marginBottom: 16 },
   header: { padding: 16, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.06)' },
