@@ -146,14 +146,19 @@ const [checkingEligibility, setCheckingEligibility] = useState(false);
   useEffect(() => {
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
   }, [messages, loading, input]);
-  const fetchCredits = async () => {
+  // Relit le solde sur le serveur ; renvoie le solde, ou null en cas d'erreur.
+  const fetchCredits = async (): Promise<number | null> => {
   try {
     const userId = await Purchases.getAppUserID();
-    const res = await fetch(`https://interview-coach2-sooty.vercel.app/api/credits?userId=${userId}`);
+    const res = await fetch(`https://interview-coach2-sooty.vercel.app/api/credits?userId=${encodeURIComponent(userId)}`);
+    if (!res.ok) return null;
     const data = await res.json();
-    setCredits(data.credits ?? 0);
+    const balance = Number(data.credits ?? 0) || 0;
+    setCredits(balance);
+    return balance;
   } catch (e) {
     console.log('Erreur fetchCredits:', e);
+    return null;
   }
 };
 const fetchOfferings = async () => {
@@ -172,12 +177,101 @@ useEffect(() => {
   fetchOfferings();
   checkSubscription();
 }, []);
-const checkSubscription = async () => {
+// Rafraîchit isPro depuis RevenueCat ; renvoie l'état Pro (false en cas d'erreur).
+const checkSubscription = async (): Promise<boolean> => {
   try {
     const customerInfo = await Purchases.getCustomerInfo();
-    setIsPro(customerInfo.entitlements.active['Unlimited'] !== undefined);
+    const active = customerInfo.entitlements.active['Unlimited'] !== undefined;
+    setIsPro(active);
+    return active;
   } catch (e) {
     console.log('Erreur checkSubscription:', e);
+    return false;
+  }
+};
+
+// --- Achats : les crédits sont ajoutés par le serveur (webhook RevenueCat) ---
+const [purchasing, setPurchasing] = useState(false);
+const [purchaseStatus, setPurchaseStatus] = useState<string | null>(null);
+
+const isPurchaseCancelled = (e: any) =>
+  e?.userCancelled === true || e?.code === Purchases.PURCHASES_ERROR_CODE.PURCHASE_CANCELLED_ERROR;
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Relit le solde toutes les 1,5 s pendant ~10 s, jusqu'à ce qu'il dépasse « before ».
+const waitForCreditIncrease = async (before: number): Promise<number | null> => {
+  for (let i = 0; i < 7; i++) {
+    await wait(1500);
+    const balance = await fetchCredits();
+    if (balance !== null && balance > before) return balance;
+  }
+  return null;
+};
+
+const findPackage = (identifier: string) =>
+  offerings?.availablePackages?.find((p: any) => p.identifier === identifier);
+
+const buyPack = async (identifier: 'custom' | 'custom2') => {
+  if (purchasing) return;
+  const pkg = findPackage(identifier);
+  if (!pkg) {
+    Alert.alert('Offre indisponible', 'Cette offre ne peut pas être chargée pour le moment. Réessaie dans un instant.');
+    return;
+  }
+  setPurchasing(true);
+  try {
+    const before = (await fetchCredits()) ?? credits ?? 0;
+    await Purchases.purchasePackage(pkg);
+    setPurchaseStatus('Achat en cours de validation…');
+    const balance = await waitForCreditIncrease(before);
+    if (balance !== null) {
+      Alert.alert('Achat confirmé', `Tu as maintenant ${balance} crédit${balance > 1 ? 's' : ''}.`);
+    } else {
+      Alert.alert(
+        'Achat en cours de validation',
+        'Ton paiement est bien enregistré. Tes crédits apparaîtront dans quelques instants.',
+      );
+    }
+    setScreen('home');
+  } catch (e) {
+    if (!isPurchaseCancelled(e)) {
+      console.log('Erreur achat:', e);
+      Alert.alert('Achat impossible', "L'achat n'a pas pu aboutir. Tu n'as pas été débité. Réessaie plus tard.");
+    }
+  } finally {
+    setPurchasing(false);
+    setPurchaseStatus(null);
+  }
+};
+
+const buySubscription = async () => {
+  if (purchasing) return;
+  const pkg = findPackage('$rc_monthly');
+  if (!pkg) {
+    Alert.alert('Offre indisponible', 'Cette offre ne peut pas être chargée pour le moment. Réessaie dans un instant.');
+    return;
+  }
+  setPurchasing(true);
+  try {
+    await Purchases.purchasePackage(pkg);
+    setPurchaseStatus('Achat en cours de validation…');
+    const active = await checkSubscription();
+    Alert.alert(
+      active ? 'Abonnement Pro activé' : 'Achat en cours de validation',
+      active
+        ? 'Tes entretiens sont maintenant illimités.'
+        : 'Ton paiement est bien enregistré. Ton abonnement sera actif dans quelques instants.',
+    );
+    setScreen('home');
+  } catch (e) {
+    if (!isPurchaseCancelled(e)) {
+      console.log('Erreur achat:', e);
+      Alert.alert('Achat impossible', "L'achat n'a pas pu aboutir. Tu n'as pas été débité. Réessaie plus tard.");
+    }
+  } finally {
+    setPurchasing(false);
+    setPurchaseStatus(null);
   }
 };
 // --- Micro : dictée continue, envoi uniquement au 2e appui (■) ---
@@ -731,70 +825,39 @@ if (screen === 'paywall') return (
         Choisis une offre pour continuer tes entretiens
       </Text>
 
+      {purchaseStatus && (
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 16 }}>
+          <ActivityIndicator color="#E8552E" />
+          <Text style={s.sub}>{purchaseStatus}</Text>
+        </View>
+      )}
+
       <TouchableOpacity
-  style={[s.btn, { marginBottom: 12 }]}
-  onPress={async () => {
-    const pkg = offerings?.availablePackages.find((p: any) => p.identifier === 'custom');
-    if (!pkg) return;
-    try {
-      await Purchases.purchasePackage(pkg);
-      const userId = await Purchases.getAppUserID();
-      await fetch('https://interview-coach2-sooty.vercel.app/api/credits', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, action: 'add', amount: 3 }),
-      });
-      await fetchCredits();
-      setScreen('home');
-    } catch (e) {
-      console.log('Erreur achat:', e);
-    }
-  }}
+  style={[s.btn, { marginBottom: 12 }, purchasing && { opacity: 0.5 }]}
+  disabled={purchasing}
+  onPress={() => buyPack('custom')}
 >
   <Text style={s.btnText}>Pack Découverte — 3 entretiens (4,99€)</Text>
 </TouchableOpacity>
 
 <TouchableOpacity
-  style={[s.btn, { marginBottom: 12 }]}
-  onPress={async () => {
-    const pkg = offerings?.availablePackages.find((p: any) => p.identifier === 'custom2');
-    if (!pkg) return;
-    try {
-      await Purchases.purchasePackage(pkg);
-      const userId = await Purchases.getAppUserID();
-      await fetch('https://interview-coach2-sooty.vercel.app/api/credits', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId, action: 'add', amount: 8 }),
-      });
-      await fetchCredits();
-      setScreen('home');
-    } catch (e) {
-      console.log('Erreur achat:', e);
-    }
-  }}
+  style={[s.btn, { marginBottom: 12 }, purchasing && { opacity: 0.5 }]}
+  disabled={purchasing}
+  onPress={() => buyPack('custom2')}
 >
   <Text style={s.btnText}>Pack Sérénité — 8 entretiens (9,99€)</Text>
 </TouchableOpacity>
 
 <TouchableOpacity
-  style={[s.btn, { marginBottom: 24 }]}
-  onPress={async () => {
-    const pkg = offerings?.availablePackages.find((p: any) => p.identifier === '$rc_monthly');
-    if (!pkg) return;
-    try {
-      await Purchases.purchasePackage(pkg);
-      setScreen('home');
-    } catch (e) {
-      console.log('Erreur achat:', e);
-    }
-  }}
+  style={[s.btn, { marginBottom: 24 }, purchasing && { opacity: 0.5 }]}
+  disabled={purchasing}
+  onPress={buySubscription}
 >
   <Text style={s.btnText}>Abonnement Pro — Illimité (19,99€/mois)</Text>
 </TouchableOpacity>
 
 
-      <TouchableOpacity onPress={() => setScreen('home')}>
+      <TouchableOpacity onPress={() => setScreen('home')} disabled={purchasing}>
         <Text style={s.back}>← Retour</Text>
       </TouchableOpacity>
     </View>
