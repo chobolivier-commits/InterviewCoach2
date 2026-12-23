@@ -252,6 +252,31 @@ const buyPack = async (identifier: 'custom' | 'custom2') => {
   }
 };
 
+// Restaure les achats du compte Google Play, puis rafraîchit isPro et le solde.
+const restorePurchases = async () => {
+  if (purchasing) return;
+  setPurchasing(true);
+  setPurchaseStatus('Restauration en cours…');
+  try {
+    await Purchases.restorePurchases();
+    const active = await checkSubscription();
+    await fetchCredits();
+    Alert.alert(
+      active ? 'Abonnement Pro restauré' : 'Aucun abonnement à restaurer.',
+      active
+        ? 'Tes entretiens sont de nouveau illimités.'
+        : "Les crédits des packs restent liés à l'installation sur laquelle ils ont été achetés.",
+    );
+    if (active) setScreen('home');
+  } catch (e) {
+    console.log('Erreur restauration:', e);
+    Alert.alert('Restauration impossible', "La restauration n'a pas pu aboutir. Vérifie ta connexion et réessaie.");
+  } finally {
+    setPurchasing(false);
+    setPurchaseStatus(null);
+  }
+};
+
 const buySubscription = async () => {
   if (purchaseDisabled) return;
   const pkg = findPackage('$rc_monthly');
@@ -874,12 +899,16 @@ if (screen === 'paywall') return (
 </TouchableOpacity>
 
 <TouchableOpacity
-  style={[s.btn, { marginBottom: 24 }, purchaseDisabled && { opacity: 0.5 }]}
+  style={[s.btn, { marginBottom: 16 }, purchaseDisabled && { opacity: 0.5 }]}
   disabled={purchaseDisabled}
   onPress={buySubscription}
 >
   <Text style={s.btnText}>Abonnement Pro — Illimité (19,99€/mois)</Text>
 </TouchableOpacity>
+
+      <TouchableOpacity onPress={restorePurchases} disabled={purchasing} style={{ alignSelf: 'center', marginBottom: 24 }}>
+        <Text style={[s.restoreLink, purchasing && { opacity: 0.5 }]}>Restaurer mes achats</Text>
+      </TouchableOpacity>
 
 
       <TouchableOpacity onPress={() => setScreen('home')} disabled={purchasing}>
@@ -930,6 +959,7 @@ chipTextActive: { color: '#FFB37A', fontWeight: '600' },
   checkboxChecked: { backgroundColor: '#E8552E', borderColor: '#E8552E' },
   checkboxMark: { color: '#fff', fontSize: 14, fontWeight: '800', lineHeight: 16 },
   waiverText: { flex: 1, color: '#B9AC9C', fontSize: 14, lineHeight: 20 },
+  restoreLink: { color: '#9C8C79', fontSize: 14, textDecorationLine: 'underline' },
   termsLink: { color: '#F2A65A', fontSize: 14, textDecorationLine: 'underline', marginLeft: 34, marginBottom: 20 },
   label: { color: '#B9AC9C', fontSize: 12, fontWeight: '700', letterSpacing: 1, textTransform: 'uppercase', marginBottom: 8, marginTop: 16 },
   textField: { backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)', borderRadius: 8, padding: 12, color: '#fff', fontSize: 15, marginBottom: 16 },
